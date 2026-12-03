@@ -7,11 +7,9 @@ provider keys can be resolved here the same way Hermes resolves them.
 
 Hard constraints — do not relax these:
 
-* Claude is read READ-ONLY. Two sources only: the macOS Keychain item
-  "Claude Code-credentials" and ~/.claude/.credentials.json. This module never
-  refreshes, rewrites, or logs a credential. Hermes's own borrower is disabled
-  (auth.adopt_external_logins: false); a second refresher would spend the
-  single-use Claude Code refresh token and log the CLI out.
+* Claude plan limits come from the profile's DirectSDK usage hook (zero
+  inference). Only Claude Code owns its login and any normal renewal. Quota
+  Desk does not read a raw Claude credential or fall back to another login.
 * Every row carries its credential `source`, the `observed_at` time of that
   snapshot, and an explicit `unavailable` reason. A missing or expired login is
   visible, never a silently dropped card.
@@ -21,7 +19,7 @@ Hard constraints — do not relax these:
 
 Provider table:
 
-* Claude — Claude Code OAuth usage (read-only)
+* Claude — Claude Code plan limits via the DirectSDK usage hook
 * Kimi — coding-plan quota via Hermes secret scope
 * MiniMax — token-plan quota via Hermes secret scope
 * Nous Portal — subscription credits via core's account read
@@ -30,11 +28,9 @@ Provider table:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
-import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,19 +43,14 @@ from hermes_constants import get_hermes_home
 
 router = APIRouter()
 
-BACKEND_VERSION = "0.3.6"
+BACKEND_VERSION = "0.3.7"
 
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-CLAUDE_OAUTH_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+CLAUDE_PROVIDER = "claude-subscription-directsdk-experimental"
+CLAUDE_SOURCE = "Claude Code via DirectSDK"
+CLAUDE_HISTORY_ID = "claude-directsdk"
 KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages"
 
-KEYCHAIN_SERVICE = "Claude Code-credentials"
-KEYCHAIN_TIMEOUT_S = 5.0
 HTTP_TIMEOUT_S = 12.0
-
-# Claude Code access tokens are ~8h. Treat anything inside this window as stale
-# so a card never implies live quota from a token that is about to die.
-TOKEN_SKEW_MS = 60_000
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -158,10 +149,11 @@ def _record_history(rows: list[dict]) -> None:
         at = _iso(now)
         entries = []
         for row in rows:
+            provider = CLAUDE_HISTORY_ID if row["id"] == "claude" else row["id"]
             for window in row.get("windows") or []:
                 used = _num(window.get("used_percent"))
                 if used is not None:
-                    entries.append(json.dumps({"at": at, "p": row["id"],
+                    entries.append(json.dumps({"at": at, "p": provider,
                                                "w": window["label"], "u": used}))
         if not entries:
             return
@@ -246,14 +238,14 @@ def _write_last_good(provider: str, row: dict) -> None:
 
 def _row(provider: str, label: str, *, plan: Optional[str] = None,
          windows: Optional[list] = None, source: Optional[str] = None,
-         unavailable: Optional[str] = None) -> dict:
+         unavailable: Optional[str] = None, observed_at: Optional[str] = None) -> dict:
     row = {
         "id": provider,
         "label": label,
         "plan": plan,
         "windows": windows or [],
         "source": source,
-        "observed_at": _iso(_now()) if (windows or []) else None,
+        "observed_at": (observed_at or _iso(_now())) if windows else None,
         "unavailable": unavailable,
         "last_good": None,
     }
@@ -261,242 +253,41 @@ def _row(provider: str, label: str, *, plan: Optional[str] = None,
         _write_last_good(provider, row)
     elif unavailable:
         last = _read_last_good().get(provider)
-        if isinstance(last, dict) and last.get("windows"):
+        if (isinstance(last, dict) and last.get("windows")
+                and (provider != "claude" or last.get("source") == source)):
             row["last_good"] = last
     return row
 
 
-# ── Claude (read-only; never refreshes) ──────────────────────────────────────
-
-def _claude_from_keychain() -> Optional[dict]:
-    """Read the Keychain item Claude Code owns. Bounded so a permission dialog
-    can never hang the route."""
-    try:
-        result = subprocess.run(
-            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-            capture_output=True, text=True, timeout=KEYCHAIN_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("keychain read timed out")
-    except OSError:
-        raise RuntimeError("keychain tool unavailable")
-    if result.returncode != 0:
-        return None
-    try:
-        payload = json.loads(result.stdout)
-    except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _claude_from_file() -> Optional[dict]:
-    try:
-        payload = json.loads(
-            (Path.home() / ".claude" / ".credentials.json").read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def _claude_record(payload: Optional[dict]) -> Optional[dict]:
-    if not isinstance(payload, dict):
-        return None
-    record = payload.get("claudeAiOauth")
-    if not isinstance(record, dict):
-        record = payload if payload.get("accessToken") else None
-    return record if isinstance(record, dict) and record.get("accessToken") else None
-
-
-def _claude_valid(record: dict) -> bool:
-    expires_at = _num(record.get("expiresAt"))
-    if expires_at is None:
-        return bool(record.get("accessToken"))
-    return (time.time() * 1000.0) < (expires_at - TOKEN_SKEW_MS)
-
-
-def _claude_token() -> tuple[Optional[str], Optional[str], Optional[str], Optional[dict]]:
-    """(token, source_label, unavailable_reason, record). Never refreshes."""
-    candidates: list[tuple[str, Optional[dict]]] = []
-    keychain = None
-    try:
-        keychain = _claude_record(_claude_from_keychain())
-        if keychain:
-            candidates.append(("Keychain (Claude Code)", keychain))
-    except RuntimeError as exc:
-        keychain_error = str(exc)
-    else:
-        keychain_error = None
-
-    record = _claude_record(_claude_from_file())
-    if record:
-        candidates.append(("~/.claude/.credentials.json", record))
-
-    if not candidates:
-        if keychain_error:
-            return None, None, f"Claude Code credential read failed: {keychain_error}", None
-        return None, None, ("No Claude Code login found on this host "
-                            "(Keychain item or ~/.claude/.credentials.json)"), None
-
-    live = [(label, rec) for label, rec in candidates if _claude_valid(rec)]
-    if live:
-        if len(live) == 1:
-            label, rec = live[0]
-        else:
-            # Both stores carry a usable token (Claude Code 2.1.x refreshes one
-            # source and not the other) — take the later expiry.
-            label, rec = max(live, key=lambda item: _num(item[1].get("expiresAt")) or 0)
-        return str(rec.get("accessToken") or "").strip(), label, None, rec
-
-    expiries = [_parse_dt(rec.get("expiresAt")) for _, rec in candidates]
-    latest = next((e for e in expiries if e), None)
-    when = f"expired {latest}" if latest else "expired"
-    return None, None, (
-        f"Claude Code access token is {when} — the login is fine and the CLI "
-        "refreshes it on its next run; this reader never refreshes it"
-    ), candidates[0][1]
-
-
-def _claude_plan(record: dict, payload: dict) -> Optional[str]:
-    tier = str(record.get("rateLimitTier") or "").strip().lower()
-    if "20x" in tier:
-        return "Max 20x"
-    if "5x" in tier:
-        return "Max 5x"
-    if "max" in tier:
-        return "Max"
-    if "pro" in tier:
-        return "Pro"
-    if str(record.get("subscriptionType") or "").strip().lower() == "max":
-        return "Max"
-    if payload.get("seven_day_opus"):
-        return "Max"
-    return None
-
-
-_CLAUDE_ACCOUNT_CACHE: dict[str, Optional[str]] = {}
-
-
-def _claude_account(token: str) -> Optional[str]:
-    """Which account this login belongs to. A Max plan can be shared, so the
-    percentages are the ACCOUNT's usage — without this label the card implies
-    they are yours alone. Cached per token; never logs the token."""
-    key = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
-    if key in _CLAUDE_ACCOUNT_CACHE:
-        return _CLAUDE_ACCOUNT_CACHE[key]
-    label: Optional[str] = None
-    try:
-        with httpx.Client(timeout=HTTP_TIMEOUT_S) as client:
-            response = client.get(
-                CLAUDE_OAUTH_PROFILE_URL,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/json",
-                    "anthropic-beta": "oauth-2025-04-20",
-                    "User-Agent": "claude-code/2.1.0",
-                },
-            )
-        if response.status_code == 200:
-            payload = response.json() or {}
-            account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
-            org = payload.get("organization") if isinstance(payload.get("organization"), dict) else {}
-            email = str(account.get("email") or "").strip()
-            kind = str(org.get("organization_type") or "").strip()
-            if email:
-                label = f"{email}" + (f" · {kind}" if kind else "")
-    except httpx.HTTPError:
-        label = None
-    _CLAUDE_ACCOUNT_CACHE[key] = label
-    return label
-
+# ── Claude (through the profile's native usage hook) ────────────────────────
 
 def fetch_claude() -> dict:
-    token, source, reason, record = _claude_token()
-    # The rate-limit tier rides on the credential record, so the plan label is
-    # known even when the usage call cannot be made.
-    plan = _claude_plan(record or {}, {})
-    if not token:
-        row = _row("claude", "Claude", plan=plan, unavailable=reason)
-        return row
+    def unavailable(reason: str) -> dict:
+        return _row("claude", "Claude", source=CLAUDE_SOURCE, unavailable=reason)
 
     try:
-        with httpx.Client(timeout=HTTP_TIMEOUT_S) as client:
-            response = client.get(
-                CLAUDE_USAGE_URL,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/json",
-                    "anthropic-beta": "oauth-2025-04-20",
-                    "User-Agent": "claude-code/2.1.0",
-                },
-            )
-        if response.status_code == 401:
-            return _row("claude", "Claude", plan=plan, source=source,
-                        unavailable="Claude usage API rejected the token (401) — "
-                                    "open Claude Code once to refresh its login")
-        if response.status_code == 429:
-            return _row("claude", "Claude", plan=plan, source=source,
-                        unavailable="Claude usage API rate-limited (429)")
-        response.raise_for_status()
-        payload = response.json() or {}
-    except httpx.HTTPError:
-        return _row("claude", "Claude", plan=plan, source=source,
-                    unavailable="Claude usage API unreachable")
-    if not isinstance(payload, dict):
-        return _row("claude", "Claude", plan=plan, source=source,
-                    unavailable="Claude usage API returned an unexpected body")
+        from agent.account_usage import fetch_account_usage
 
-    windows: list[dict] = []
-    for key, label in (("five_hour", "Current session"),
-                       ("seven_day", "Current week"),
-                       ("seven_day_opus", "Opus week"),
-                       ("seven_day_sonnet", "Sonnet week")):
-        window = payload.get(key) if isinstance(payload.get(key), dict) else {}
-        used = _num(window.get("utilization"))
-        if used is None:
-            continue
-        windows.append(_window(label, used, window.get("resets_at")))
+        snapshot = fetch_account_usage(CLAUDE_PROVIDER)
+    except Exception:
+        return unavailable("Claude Code usage lookup failed")
+    if snapshot is None:
+        return unavailable("Claude DirectSDK did not return a usage snapshot for this profile")
+    if not snapshot.available:
+        # The hook's failure text can contain paths or profile settings; keep it out of the UI.
+        return unavailable("Claude Code plan limits unavailable — check /usage in a DirectSDK session")
 
-    # Model-scoped limits (e.g. Fable). Current accounts return per-model
-    # windows here as `limits[].scope.model.display_name`; the legacy
-    # `seven_day_opus`/`seven_day_sonnet` fields are null on those accounts.
-    seen_models: set[str] = set()
-    for item in payload.get("limits") if isinstance(payload.get("limits"), list) else []:
-        if not isinstance(item, dict):
-            continue
-        scope = item.get("scope") if isinstance(item.get("scope"), dict) else {}
-        model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
-        name = str(model.get("display_name") or "").strip()
-        used = _num(item.get("percent"))
-        if not name or used is None or name.lower() in seen_models:
-            continue
-        seen_models.add(name.lower())
-        kind = str(item.get("kind") or "").strip()
-        label = f"{name} (weekly)" if "weekly" in kind else name
-        windows.append(_window(label, used, item.get("resets_at")))
+    windows = []
+    for window in snapshot.windows:
+        used = _num(window.used_percent)
+        if used is not None:
+            windows.append(_window(window.label, used, window.reset_at, window.detail))
+    if not windows:
+        return unavailable("Claude Code did not report any plan windows")
 
-    details: list[str] = []
-    extra = payload.get("extra_usage") if isinstance(payload.get("extra_usage"), dict) else {}
-    if extra.get("is_enabled"):
-        used_credits = _num(extra.get("used_credits"))
-        limit = _num(extra.get("monthly_limit"))
-        if used_credits is not None and limit is not None:
-            currency = str(extra.get("currency") or "USD")
-            details.append(f"Extra usage {used_credits:.2f} / {limit:.2f} {currency}")
-
-    if not windows and not details:
-        return _row("claude", "Claude", plan=plan, source=source,
-                    unavailable="Claude usage API returned no windows for this account")
-
-    # Added last so the "no windows" branch above stays reachable.
-    account = _claude_account(token)
-    if account:
-        details.append(f"Account: {account}")
-        details.append("Max limits are per account, not per person")
-
-    row = _row("claude", "Claude", plan=plan or _claude_plan(record or {}, payload),
-               windows=windows, source=source)
-    row["details"] = details
+    row = _row("claude", "Claude", plan=snapshot.plan, windows=windows,
+               source=CLAUDE_SOURCE, observed_at=snapshot.fetched_at.isoformat())
+    row["details"] = [*snapshot.details, "Plan limits are per account, not per person"]
     return row
 
 
@@ -880,10 +671,11 @@ async def usage() -> dict:
             rows.append(row)
     _record_history(rows)
     for row in rows:
+        provider = CLAUDE_HISTORY_ID if row["id"] == "claude" else row["id"]
         for window in row.get("windows") or []:
             used = _num(window.get("used_percent"))
             if used is not None and used < 100:
-                projection = _projection(row["id"], window["label"], used,
+                projection = _projection(provider, window["label"], used,
                                          window.get("reset_at"))
                 if projection is not None:
                     window["projection"] = projection

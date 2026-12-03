@@ -6,7 +6,7 @@ from, and why a provider couldn't be read.
 
 | Provider | Source | What you get |
 |---|---|---|
-| **Claude** (Max) | macOS Keychain `Claude Code-credentials`, or `~/.claude/.credentials.json` | Current session, current week, and any model-scoped limit (e.g. **Fable**) |
+| **Claude** | The active profile's Claude DirectSDK usage hook | Session, weekly, and model-scoped windows when reported by Claude Code |
 | **Kimi** (coding plan) | Hermes secret scope (`kimi-coding`) | Weekly and 5-hour session windows |
 | **MiniMax** (coding plan) | Hermes secret scope (`minimax` / `MINIMAX_API_KEY`) | Weekly and 5-hour session windows |
 | **Nous Portal** | Nous account API | Plan, subscription credits, top-up, rollover, renewal |
@@ -20,13 +20,13 @@ its own history samples.
 
 ## Read-only by construction
 
-This plugin **never refreshes, rewrites, or logs a credential** — the single most
-important property for the Claude path, because Claude's refresh token is
-single-use and a second refresher can log the Claude Code CLI out.
-
-- Claude is read from the stores the CLI owns. If the access token is expired the
-  card says so, shows the last known snapshot with its timestamp, and never
-  touches the login. Run Claude Code once and the CLI refreshes its own token.
+- Claude uses the `claude-subscription-directsdk-experimental` provider's native
+  usage check, without an inference turn. It honors the provider's Claude Code
+  login selection, including an isolated config directory. Quota Desk never reads
+  or copies Claude credentials; any normal renewal belongs to Claude Code.
+- If that hook is unavailable, the card shows why and, if available, its last
+  DirectSDK snapshot with its original timestamp. It never falls back to the
+  legacy Claude login.
 - Kimi resolves through Hermes's own Bitwarden-backed secret scope rather than a
   copy of the key.
 - Every row carries its **credential source** and the **age of the snapshot**.
@@ -70,24 +70,17 @@ The gateway must be restarted after install so the backend route is mounted.
 
 ## Notes and limitations
 
-- **Claude percentages are the account's, not a person's.** On a shared Max plan
-  the bar moves for every user of that login. The card names the account it read,
-  so a shared cap can't be misread as your own usage.
-- Per-model Claude limits (Fable, Opus, Sonnet…) are read from
-  `limits[].scope.model` in the usage payload. The legacy `seven_day_opus` /
-  `seven_day_sonnet` fields are `null` on current accounts, so readers built on
-  those fields show nothing for model-scoped usage.
+- **Claude percentages are the account's, not a person's.** On a shared plan,
+  the bar moves for every user of the selected login. The card does not fetch
+  or display the account email.
 - Nous Portal: the subscription gauge can read 100% while top-up and rollover
   credits remain usable — the dollar figures in the card are the honest signal.
-- The Claude reader prefers the Keychain login; `~/.claude/.credentials.json` is
-  used only as a fallback (they can belong to different accounts).
 
 ## Requirements
 
 Hermes with the native Desktop app and the web dashboard plugin routes
-(`/api/plugins/<id>/`). Verified against Hermes with
-`hermes plugins validate` passing 16/16, including *no core override* and
-*desktop surface stays inside the plugin SDK surface*.
+(`/api/plugins/<id>/`). The Claude card requires the DirectSDK provider and its
+native usage hook. Verify the package with `hermes plugins validate`.
 
 ## License
 

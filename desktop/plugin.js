@@ -17,7 +17,7 @@ import { useEffect, useState } from 'react'
 const ID = 'quota-desk'
 const ROUTE = '/quota-desk'
 const POLL_MS = 120000
-const UI_VERSION = '0.3.4'
+const UI_VERSION = '0.3.7'
 
 // Status-bar chip visibility is a per-app preference, toggled from the page.
 const CHIP_HIDDEN_KEY = 'quota-desk:chip-hidden'
@@ -326,7 +326,7 @@ function QuotaDeskPage() {
               jsx('button', {
                 className: 'qd-refreshbtn',
                 disabled: !!(query && query.isFetching),
-                title: 'Re-read every provider now (Claude is re-read from the CLI store — run Claude Code once first if its token expired)',
+                title: 'Re-read provider quota. Claude uses the profile’s Claude Code login via DirectSDK.',
                 onClick: () => { if (query && query.refetch) query.refetch() },
                 children: query && query.isFetching ? 'Reading…' : 'Refresh'
               })
